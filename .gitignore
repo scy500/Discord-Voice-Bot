@@ -1,0 +1,21 @@
+# Build-Artefakte
+bin/
+obj/
+.vs/
+*.user
+
+# GEHEIM – niemals committen!
+Properties/launchSettings.json
+.env
+*.env
+
+# Python-TTS-Server
+tts-server/.venv/
+tts-server/__pycache__/
+tts-server/*.gguf
+tts-server/*.onnx
+
+# Audio-Modelle / große Dateien
+*.pt
+*.pth
+*.ckpt
