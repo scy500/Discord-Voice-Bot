@@ -45,7 +45,16 @@ public sealed class ChatService
 
         using var res = await _http.PostAsJsonAsync(
             "https://nano-gpt.com/api/v1/chat/completions", payload);
-        res.EnsureSuccessStatusCode();
+
+        // Don't crash the response pipeline on API errors - log the
+        // reason (invalid key, no credits, unknown model, ...) and
+        // return "" so the utterance is skipped gracefully.
+        if (!res.IsSuccessStatusCode)
+        {
+            Console.WriteLine($"[CHAT] FAILED {(int)res.StatusCode}: "
+                + await res.Content.ReadAsStringAsync());
+            return "";
+        }
 
         using var doc = JsonDocument.Parse(
             await res.Content.ReadAsStringAsync());

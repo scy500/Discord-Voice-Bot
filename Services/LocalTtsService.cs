@@ -21,7 +21,7 @@ public sealed class LocalTtsService : ITtsService
         if (channels != 1)
             throw new Exception("Local TTS server must deliver mono audio.");
 
-        // The rate comes from the WAV header: XTTS 24 kHz, Piper 22.05 kHz, whatever
+        // The rate comes from the WAV header: XTTS 24 kHz, Piper 22.05 kHz
         return new TtsAudio(pcm, rate);
     }
 }
