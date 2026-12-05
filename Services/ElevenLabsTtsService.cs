@@ -1,6 +1,6 @@
-// Services/ElevenLabsTtsService.cs
+// Services/ElevenLabsTtsService.cs - cloud TTS via ElevenLabs
+
 using System.Net.Http.Json;
-using System.Threading.Tasks;
 
 public sealed class ElevenLabsTtsService : ITtsService
 {
@@ -18,7 +18,7 @@ public sealed class ElevenLabsTtsService : ITtsService
         var payload = new
         {
             text,
-            model_id = "eleven_flash_v2_5",
+            model_id = "eleven_flash_v2_5",  // fastest variant, good for conversations
             voice_settings = new { stability = 0.5, similarity_boost = 0.75 }
         };
 
@@ -28,7 +28,7 @@ public sealed class ElevenLabsTtsService : ITtsService
             payload);
         res.EnsureSuccessStatusCode();
 
-        // output_format=pcm_16000 = rohes PCM, 16 kHz, mono
+        // output_format=pcm_16000 = raw PCM, 16 kHz, mono
         return new TtsAudio(await res.Content.ReadAsByteArrayAsync(), 16000);
     }
 }

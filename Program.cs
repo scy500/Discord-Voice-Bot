@@ -1,77 +1,234 @@
-﻿// Grobe Struktur (NetCord) – Signaturen in der NetCord-Doku prüfen!
+﻿// Program.cs - Discord voice bot (NetCord 1.0.0-beta.31)
+// All APIs verified against github.com/NetCordDev/NetCord docs
+
+using System.Collections.Concurrent;
+using System.Reflection;
+using NetCord;
 using NetCord.Gateway;
 using NetCord.Gateway.Voice;
-using System;
-using System.Collections.Concurrent;
-using System.IO;
-using System.Threading;
-using System.Threading.Tasks;
+using NetCord.Logging;
+using NetCord.Services;
+using NetCord.Services.ApplicationCommands;
 
-var chat = new ChatService(Env("NANO_GPT_API_KEY"));
-var stt = new SttService(Env("NANO_GPT_API_KEY"));
-var tts = new TtsService(Env("ELEVENLABS_API_KEY"), Env("ELEVENLABS_VOICE_ID"));
+// ============ 1. Boot services ============
+BotState.Chat = new ChatService(Env("NANO_GPT_API_KEY"));
+BotState.Stt = new SttService(Env("NANO_GPT_API_KEY"));
+TtsProvider.Init();
+Console.WriteLine("TTS provider: "
+    + (Environment.GetEnvironmentVariable("TTS_PROVIDER") ?? "local"));
 
+// ============ 2. Gateway client ============
 var client = new GatewayClient(
     new BotToken(Env("DISCORD_TOKEN")),
     new GatewayClientConfig
     {
         Intents = GatewayIntents.Guilds | GatewayIntents.GuildVoiceStates
     });
+BotState.Client = client;
 
-var speakLock = new SemaphoreSlim(1, 1);
-var detectors = new ConcurrentDictionary<ulong, UtteranceDetector>();
-bool botIsSpeaking = false;
-VoiceConnection? voice = null;   // wird bei /join gesetzt
+// ============ 3. Register slash commands ============
+var commands = new ApplicationCommandService<SlashCommandContext>();
+await commands.AddModulesAsync(Assembly.GetExecutingAssembly());
 
-// 1. Slash-Command /join: Channel ermitteln (Parameter oder VoiceState des
-//    Aufrufers), dann verbinden und Empfangs-Event abonnieren.
-//    Etwa: voice = await client.JoinVoiceChannelAsync(guildId, channelId);
-//          voice.VoiceReceive += e => OnVoiceFrame(e.UserId, e.Data);
-//    Eigene Pakete (client.CurrentUser.Id) und andere Bots ignorieren!
-
-// 2. Empfangene 20-ms-Frames je User durch den Detektor jagen
-void OnVoiceFrame(ulong userId, byte[] opusData)
+client.Ready += async () =>
 {
-    if (botIsSpeaking || voice is null) return;   // verhindert Selbst-Echo
+    await commands.CreateAsync(client);
+    Console.WriteLine("Bot is online - use /join to get started.");
+};
 
-    var pcm48k = voice.OpusDecodeAsync(opusData);  // -> 48 kHz Stereo s16le
-    var det = detectors.GetOrAdd(userId, _ => new UtteranceDetector());
-
-    if (det.Process(pcm48k) is { } utterance)
-        _ = RespondAsync(utterance, userId);
-}
-
-// 3. Der eigentliche Loop: Hoeren -> Denken -> Sprechen
-async Task RespondAsync(byte[] pcm48k, ulong userId)
+client.SlashCommandExecuted += async (interaction) =>
 {
-    await speakLock.WaitAsync();
     try
     {
-        botIsSpeaking = true;
-
-        var text = await stt.TranscribeAsync(AudioHelper.ToWav16kMono(pcm48k));
-        if (string.IsNullOrWhiteSpace(text)) return;
-        Console.WriteLine($"User {userId}: {text}");
-
-        var reply = await chat.GetReplyAsync("Nutzer", text);
-        Console.WriteLine($"Bot: {reply}");
-
-        var pcm16k = await tts.SynthesizeAsync(reply);
-        using var stream = new MemoryStream(
-            AudioHelper.UpsampleTo48kStereo(pcm16k));
-
-        await voice.SendAsync(stream);   // NetCord macht Opus-Encoding + Framing
+        var result = await commands.ExecuteAsync(
+            new SlashCommandContext(interaction, commands));
+        if (result is IFailResult fail)
+            Console.WriteLine($"Command error: {fail.ErrorMessage}");
     }
-    finally
+    catch (Exception ex)
     {
-        botIsSpeaking = false;
-        speakLock.Release();
+        Console.WriteLine(ex);
     }
-}
+};
 
 await client.StartAsync();
 await Task.Delay(-1);
 
-static string Env(string name) =>
-    Environment.GetEnvironmentVariable(name)
-    ?? throw new Exception($"{name} nicht gesetzt");
+static string Env(string name)
+    => Environment.GetEnvironmentVariable(name)
+       ?? throw new InvalidOperationException(
+           $"Missing environment variable '{name}'!");
+
+// ============ 4. Shared state ============
+public static class BotState
+{
+    public static GatewayClient Client = null!;
+    public static ChatService Chat = null!;
+    public static SttService Stt = null!;
+    public static VoiceClient? Voice;                       // was: VoiceConnection (does not exist)
+    public static ulong GuildId;
+    public static readonly OpusDecoder Decoder = new(VoiceChannels.Stereo); // 48 kHz s16le
+    public static readonly ConcurrentDictionary<ulong, string> UserNames = new();
+    public static readonly ConcurrentDictionary<ulong, UtteranceDetector> Detectors = new();
+    public static readonly SemaphoreSlim SpeakLock = new(1, 1);
+    public static volatile bool BotIsSpeaking;
+}
+
+// ============ 5. The pipeline: listen -> think -> speak ============
+public static class VoicePipeline
+{
+    // Real NetCord event: Func<VoiceReceiveEventArgs, ValueTask>
+    public static ValueTask OnVoiceReceive(VoiceReceiveEventArgs args)
+    {
+        var voice = BotState.Voice;
+        if (voice is null || BotState.BotIsSpeaking)
+            return ValueTask.CompletedTask;
+
+        // Resolve which user this SSRC belongs to
+        if (!voice.Cache.SsrcUsers.TryGetValue(args.Ssrc, out var userId))
+            return ValueTask.CompletedTask;
+
+        // Never listen to ourselves - prevents an echo loop
+        if (userId == BotState.Client.CurrentUser.Id)
+            return ValueTask.CompletedTask;
+
+        // Opus -> PCM 48 kHz stereo s16le
+        // frameSize = max samples per channel (120 ms @ 48 kHz = 5760)
+        var pcm = new byte[5760 * 2 * 2];
+        int samplesPerChannel =
+            BotState.Decoder.Decode(args.Frame, pcm, 5760, false);
+        int byteCount = samplesPerChannel * 2 /* channels */ * 2 /* s16 */;
+
+        var detector = BotState.Detectors.GetOrAdd(
+            userId, _ => new UtteranceDetector());
+
+        if (detector.Process(pcm.AsSpan(0, byteCount)) is { } utterance)
+            _ = RespondAsync(utterance, userId);
+
+        return ValueTask.CompletedTask;
+    }
+
+    static async Task RespondAsync(byte[] pcm48k, ulong userId)
+    {
+        // Only one response at a time
+        if (!await BotState.SpeakLock.WaitAsync(0)) return;
+        try
+        {
+            BotState.BotIsSpeaking = true;
+
+            // --- 1. STT ---
+            var wav = AudioHelper.ToWav16kMono(pcm48k);
+            var heard = await BotState.Stt.TranscribeAsync(wav);
+            if (string.IsNullOrWhiteSpace(heard)) return;
+
+            if (!BotState.UserNames.TryGetValue(userId, out var name))
+            {
+                try { name = (await BotState.Client.Rest.GetUserAsync(userId)).Username; }
+                catch { name = userId.ToString(); }
+                BotState.UserNames[userId] = name;
+            }
+            Console.WriteLine($"{name}: {heard}");
+
+            // --- 2. Chat ---
+            var reply = await BotState.Chat.GetReplyAsync(name, heard);
+            Console.WriteLine($"Bot: {reply}");
+
+            // --- 3. TTS ---
+            var audio = await TtsProvider.Current.SynthesizeAsync(reply);
+            var pcm48 = AudioHelper.ResampleTo48kStereo(audio.Pcm, audio.SampleRate);
+
+            // --- 4. Play it back: wrap PCM in an OpusEncodeStream ---
+            var voiceClient = BotState.Voice!;
+            using var voiceStream = voiceClient.CreateVoiceStream();
+            using OpusEncodeStream encodeStream = new(
+                voiceStream, PcmFormat.Short, VoiceChannels.Stereo, OpusApplication.Audio);
+            await encodeStream.WriteAsync(pcm48);
+            await encodeStream.FlushAsync();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine(ex);
+        }
+        finally
+        {
+            BotState.BotIsSpeaking = false;
+            BotState.SpeakLock.Release();
+        }
+    }
+}
+
+// ============ 6. Slash commands ============
+public class VoiceCommands : ApplicationCommandModule<SlashCommandContext>
+{
+    [SlashCommand("join", "Bot joins your voice channel",
+        Contexts = [InteractionContextType.Guild])]
+    public async Task Join()
+    {
+        var guild = Context.Guild
+            ?? throw new Exception("Only usable inside a server.");
+
+        // Which voice channel is the caller in?
+        if (!guild.VoiceStates.TryGetValue(Context.User.Id, out var voiceState)
+            || voiceState.ChannelId is not { } channelId)
+        {
+            await RespondAsync("You are not in a voice channel!");
+            return;
+        }
+
+        // Join returns an UNCONNECTED VoiceClient - StartAsync is required
+        var voiceClient = await BotState.Client.JoinVoiceChannelAsync(
+            guild.Id,
+            channelId,
+            new VoiceClientConfiguration
+            {
+                Logger = new ConsoleLogger(),
+            });
+        await voiceClient.StartAsync();
+
+        // Required before we are allowed to send voice
+        await voiceClient.EnterSpeakingStateAsync(
+            new SpeakingProperties(SpeakingFlags.Microphone));
+
+        // Hook up the receive event
+        voiceClient.VoiceReceive += VoicePipeline.OnVoiceReceive;
+
+        BotState.Voice = voiceClient;
+        BotState.GuildId = guild.Id;
+
+        await RespondAsync("I'm here! Just talk to me.");
+    }
+
+    [SlashCommand("leave", "Bot leaves the voice channel",
+        Contexts = [InteractionContextType.Guild])]
+    public async Task Leave()
+    {
+        if (BotState.Voice is null)
+        {
+            await RespondAsync("I'm not in a voice channel right now.");
+            return;
+        }
+
+        await BotState.Voice.CloseAsync();
+        // Update the voice state so Discord actually moves us out
+        await BotState.Client.UpdateVoiceStateAsync(
+            new VoiceStateProperties(BotState.GuildId, channelId: null));
+
+        BotState.Voice = null;
+        await RespondAsync("Bye! o/");
+    }
+
+    [SlashCommand("tts", "Switch between ElevenLabs and the local voice",
+        Contexts = [InteractionContextType.Guild])]
+    public async Task Switch(string provider)
+    {
+        // Plain parameter - NetCord generates the option from the name,
+        // no SlashCommandParameter attribute exists in beta.31
+        if (provider is not ("local" or "elevenlabs"))
+        {
+            await RespondAsync("Only 'local' or 'elevenlabs' allowed.");
+            return;
+        }
+        TtsProvider.Switch(provider);
+        await RespondAsync($"Voice switched to: {provider}");
+    }
+}

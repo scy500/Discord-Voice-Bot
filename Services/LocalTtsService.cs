@@ -1,7 +1,6 @@
-// Services/LocalTtsService.cs
-using System;
+// Services/LocalTtsService.cs - local TTS (XTTS etc.) via a small HTTP server
+
 using System.Net.Http.Json;
-using System.Threading.Tasks;
 
 public sealed class LocalTtsService : ITtsService
 {
@@ -20,9 +19,9 @@ public sealed class LocalTtsService : ITtsService
             await res.Content.ReadAsByteArrayAsync());
 
         if (channels != 1)
-            throw new Exception("Lokaler TTS-Server soll Mono liefern.");
+            throw new Exception("Local TTS server must deliver mono audio.");
 
-        // Rate wird mitgegeben: XTTS 24 kHz, Piper 22,05 kHz, egal
+        // The rate comes from the WAV header: XTTS 24 kHz, Piper 22.05 kHz, whatever
         return new TtsAudio(pcm, rate);
     }
 }
