@@ -26,11 +26,15 @@ Console.WriteLine("TTS provider: "
     + (Environment.GetEnvironmentVariable("TTS_PROVIDER") ?? "local"));
 
 // ============ 2. Gateway client ============
+// GuildUsers = privileged intent! Enable it in the Discord
+// Developer Portal first (Bot -> Server Members Intent).
 var client = new GatewayClient(
     new BotToken(Env("DISCORD_TOKEN")),
     new GatewayClientConfiguration
     {
-        Intents = GatewayIntents.Guilds | GatewayIntents.GuildVoiceStates,
+        Intents = GatewayIntents.Guilds
+            | GatewayIntents.GuildVoiceStates
+            | GatewayIntents.GuildUsers,
         Logger = new ConsoleLogger(),
     });
 BotState.Client = client;
@@ -196,11 +200,32 @@ public class VoiceCommands : ApplicationCommandModule<SlashCommandContext>
 
         // JoinVoiceChannelAsync returns an UNCONNECTED client
         var voiceClient = await BotState.Client.JoinVoiceChannelAsync(
-            guild.Id, channelId,
-            new VoiceClientConfiguration { Logger = new ConsoleLogger() });
+    guild.Id, channelId,
+    new VoiceClientConfiguration
+    {
+        Version = VoiceApiVersion.V7,        // <-- skip DAVE entirely
+        Logger = new ConsoleLogger(LogLevel.Debug),
+    });
+
+        // --- NetCord beta.31 workaround -----------------------------------
+        // The voice cache (which feeds the DAVE MLS group with user IDs)
+        // is only populated when someone subscribes to UserConnect/Speaking.
+        // ClientConnect arrives right after Identify, so these handlers
+        // MUST be attached BEFORE StartAsync()!
+        voiceClient.UserConnect += _ => ValueTask.CompletedTask;
+        voiceClient.Speaking += _ => ValueTask.CompletedTask;
 
         // Actually establish the voice/websocket connection
         await voiceClient.StartAsync();
+
+        // Dump the cache after Ready so we can SEE whether the user IDs
+        // made it in (diagnosis for the MLS issue)
+        voiceClient.Ready += () =>
+        {
+            Console.WriteLine($"Voice cache users: "
+                + string.Join(", ", voiceClient.Cache.Users));
+            return ValueTask.CompletedTask;
+        };
 
         // Required before we are allowed to send voice
         await voiceClient.EnterSpeakingStateAsync(

@@ -9,6 +9,7 @@
 
 	<ItemGroup>
 		<None Include="opus.dll" CopyToOutputDirectory="PreserveNewest" />
+		<None Include="libdave.dll" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
 
 	<ItemGroup>
