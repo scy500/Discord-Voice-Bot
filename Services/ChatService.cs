@@ -7,7 +7,9 @@ using System.Text.Json;
 public sealed class ChatService
 {
     private readonly HttpClient _http = new();
-    private readonly string _model;
+
+    // Public so the /model command can switch it at runtime
+    public string Model { get; set; }
 
     // The bot's entire personality lives in this system prompt.
     // Kept in German on purpose - the bot is supposed to speak German.
@@ -23,7 +25,7 @@ public sealed class ChatService
 
     public ChatService(string nanoGptApiKey, string model = "openai/gpt-4o-mini")
     {
-        _model = model;
+        Model = model;
         _http.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", nanoGptApiKey);
     }
@@ -32,7 +34,7 @@ public sealed class ChatService
     {
         var payload = new
         {
-            model = _model,
+            model = Model,          
             max_tokens = 150,
             messages = new object[]
             {
@@ -41,13 +43,5 @@ public sealed class ChatService
             }
         };
 
-        using var res = await _http.PostAsJsonAsync(
-            "https://nano-gpt.com/api/v1/chat/completions", payload);
-        res.EnsureSuccessStatusCode();
-
-        using var doc = JsonDocument.Parse(
-            await res.Content.ReadAsStringAsync());
-        return doc.RootElement.GetProperty("choices")[0]
-                  .GetProperty("message").GetProperty("content").GetString() ?? "";
     }
 }

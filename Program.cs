@@ -1,4 +1,4 @@
-﻿/// Program.cs - Discord voice bot (NetCord 1.0.0-beta.31)
+﻿// Program.cs - Discord voice bot (NetCord 1.0.0-beta.31)
 // All NetCord APIs verified against the official docs/examples
 
 using System.Collections.Concurrent;
@@ -10,13 +10,18 @@ using NetCord.Rest;
 using NetCord.Services;
 using NetCord.Services.ApplicationCommands;
 
-// Load secrets from the .env file (KEY=value, one per line)
-DotNetEnv.Env.Load();                     
+// Load secrets from the .env file (KEY=value, one per line).
+// Must run BEFORE any Env(...) call below.
+DotNetEnv.Env.Load();
 
 // ============ 1. Boot services ============
-BotState.Chat = new ChatService(Env("NANO_GPT_API_KEY"));
+var chatModel = Environment.GetEnvironmentVariable("NANO_GPT_MODEL")
+    ?? "openai/gpt-4o-mini";
+BotState.Chat = new ChatService(Env("NANO_GPT_API_KEY"), chatModel);
 BotState.Stt = new SttService(Env("NANO_GPT_API_KEY"));
 TtsProvider.Init();
+
+Console.WriteLine($"Chat model:  {BotState.Chat.Model}");
 Console.WriteLine("TTS provider: "
     + (Environment.GetEnvironmentVariable("TTS_PROVIDER") ?? "local"));
 
@@ -59,7 +64,7 @@ client.InteractionCreate += async interaction =>
     }
 };
 
-// Register the commands so Discord knows about /join, /leave, /tts
+// Register the commands so Discord knows about /join, /leave, /tts, /model
 await commands.RegisterCommandsAsync(client.Rest, client.Id);
 
 await client.StartAsync();
@@ -68,7 +73,8 @@ await Task.Delay(-1);
 static string Env(string name)
     => Environment.GetEnvironmentVariable(name)
        ?? throw new InvalidOperationException(
-           $"Missing environment variable '{name}'!");
+           $"Missing environment variable '{name}'! "
+           + "Put it in the .env file next to VoiceBot.csproj.");
 
 // ============ 4. Shared state ============
 public static class BotState
@@ -78,7 +84,7 @@ public static class BotState
     public static SttService Stt = null!;
     public static VoiceClient? Voice;
     public static ulong GuildId;
-    // 48 kHz stereo decoder, created once (check OpusDecoder ctor: channels only)
+    // 48 kHz stereo decoder, created once
     public static readonly OpusDecoder Decoder = new(VoiceChannels.Stereo);
     public static readonly ConcurrentDictionary<ulong, string> UserNames = new();
     public static readonly ConcurrentDictionary<ulong, UtteranceDetector> Detectors = new();
@@ -241,5 +247,20 @@ public class VoiceCommands : ApplicationCommandModule<SlashCommandContext>
         TtsProvider.Switch(provider);
         await RespondAsync(
             InteractionCallback.Message($"Voice switched to: {provider}"));
+    }
+
+    [SlashCommand("model", "Switch the chat model (ID from nano-gpt.com/models)",
+        Contexts = [InteractionContextType.Guild])]
+    public async Task SetModel(string modelId)
+    {
+        if (string.IsNullOrWhiteSpace(modelId))
+        {
+            await RespondAsync(InteractionCallback.Message(
+                "Please provide a model ID, e.g. 'google/gemini-2.0-flash'."));
+            return;
+        }
+        BotState.Chat.Model = modelId;
+        await RespondAsync(
+            InteractionCallback.Message($"Chat model switched to: {modelId}"));
     }
 }
