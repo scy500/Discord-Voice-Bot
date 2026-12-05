@@ -1,41 +1,90 @@
-// Audio/UtteranceDetector.cs - energy-based VAD that segments speech
-// into complete utterances (ends after ~900 ms of silence)
+// Audio/UtteranceDetector.cs - energy-based VAD, timer-gesteuert.
+// NEU: Das Ende einer Aeußerung wird per Timer erkannt, NICHT per
+// Silence-Frame-Zaehlung. Grund: libdave/Discord verwerfen Silence-Frames
+// bevor sie im Handler ankommen - frame-basierte Silence-Erkennung
+// funktioniert deshalb bei DisCatSharp nicht zuverlaessig.
 
-public sealed class UtteranceDetector
+public sealed class UtteranceDetector : IDisposable
 {
-    private const int FrameMs = 20;
-    private const int EndSilenceMs = 900;      // silence that ends an utterance
-    private const int MaxMs = 20_000;          // hard cap, safety brake
-    private const double VoiceThreshold = 500; // RMS threshold (0-32767), tune this!
+    private const int FrameMs = 20;          // Discord/Opus-Frame = 20 ms
+    private const int EndSilenceMs = 900;    // Ruhe, die eine Aeußerung beendet
+    private const int MaxMs = 20_000;        // Hard Cap als Sicherheitsbremse
+    private const double VoiceThreshold = 500; // RMS-Schwelle, ggf. tunen!
 
+    private readonly object _lock = new();
     private readonly List<byte> _buffer = new();
-    private bool _recording;
-    private int _silenceMs, _recordedMs;
+    private readonly Action<byte[]> _onUtterance;
+    private Timer? _timer;
 
-    // frame = 20 ms of Discord PCM (48 kHz, stereo, s16le)
-    public byte[]? Process(ReadOnlySpan<byte> frame)
+    private bool _recording;
+    private long _lastVoiceTick;
+    private int _recordedMs;
+
+    public UtteranceDetector(Action<byte[]> onUtterance)
+    {
+        _onUtterance = onUtterance;
+        _timer = new Timer(_ => CheckSilence(), null, 250, 250);
+    }
+
+    // frame = 20 ms Discord-PCM (48 kHz, stereo, s16le)
+    public void Process(ReadOnlySpan<byte> frame)
     {
         bool voice = Rms(frame) > VoiceThreshold;
+        long now = Environment.TickCount64;
 
-        if (!_recording)
+        lock (_lock)
         {
-            if (!voice) return null;
-            _recording = true;
-            _silenceMs = 0;
-            _recordedMs = 0;
-            _buffer.Clear();
+            if (!voice && !_recording)
+                return; // nur Ruhe vor der Aufnahme: egal
+
+            if (voice)
+            {
+                if (!_recording)
+                {
+                    _recording = true;
+                    _recordedMs = 0;
+                    _buffer.Clear();
+                }
+                _buffer.AddRange(frame.ToArray());
+                _recordedMs += FrameMs;
+                _lastVoiceTick = now;
+            }
+            else
+            {
+                // Silence-Frames: nur als "es ist noch ruhig" vermerken,
+                // NICHT puffern (Whisper braucht die Stille nicht).
+                _lastVoiceTick = now;
+            }
+
+            if (_recording && _recordedMs >= MaxMs)
+                Flush();
         }
+    }
 
-        _buffer.AddRange(frame.ToArray());
-        _recordedMs += FrameMs;
-        _silenceMs = voice ? 0 : _silenceMs + FrameMs;
+    // Timer-Callback: 900 ms keine Stimme mehr gehoert? -> fertig.
+    private void CheckSilence()
+    {
+        lock (_lock)
+        {
+            if (_recording
+                && Environment.TickCount64 - _lastVoiceTick >= EndSilenceMs)
+                Flush();
+        }
+    }
 
-        if (_silenceMs < EndSilenceMs && _recordedMs < MaxMs) return null;
-
+    private void Flush()
+    {
         byte[] utterance = _buffer.ToArray();
         _buffer.Clear();
         _recording = false;
-        return utterance;
+        if (utterance.Length > 0)
+            _ = Task.Run(() => _onUtterance(utterance));
+    }
+
+    public void Dispose()
+    {
+        _timer?.Dispose();
+        _timer = null;
     }
 
     private static double Rms(ReadOnlySpan<byte> frame)

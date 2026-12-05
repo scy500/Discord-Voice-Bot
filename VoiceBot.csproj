@@ -5,17 +5,17 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
+		<!-- NU1901: transitive NuGet.Packaging/Protocol (low severity) -->
+		<NoWarn>$(NoWarn);NU1901</NoWarn>
 	</PropertyGroup>
 
 	<ItemGroup>
-		<None Include="opus.dll" CopyToOutputDirectory="PreserveNewest" />
-		<None Include="libdave.dll" CopyToOutputDirectory="PreserveNewest" />
-	</ItemGroup>
-
-	<ItemGroup>
+		<PackageReference Include="DisCatSharp" Version="10.7.0" />
+		<PackageReference Include="DisCatSharp.ApplicationCommands" Version="10.7.0" />
+		<PackageReference Include="DisCatSharp.Voice" Version="10.7.0" />
+		<PackageReference Include="DisCatSharp.Voice.Natives" Version="10.7.0" />
 		<PackageReference Include="DotNetEnv" Version="3.2.0" />
-		<PackageReference Include="NetCord" Version="1.0.0-beta.31" />
-		<PackageReference Include="NetCord.Services" Version="1.0.0-beta.31" />
+		<PackageReference Include="System.Security.Cryptography.Pkcs" Version="8.0.2" />
 	</ItemGroup>
 
 </Project>
