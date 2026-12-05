@@ -23,6 +23,7 @@ TTS_PROVIDER=elevenlabs
 
 # ElevenLabs (only needed for TTS_PROVIDER=elevenlabs)
 ELEVENLABS_API_KEY= Your Elevenlabs API Key
+
 ELEVENLABS_VOICE_ID= Your chosen Voice ID. Free trial can not use community voices in API as of writing this
 
 # Local XTTS server (only needed for TTS_PROVIDER=local)
