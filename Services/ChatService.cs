@@ -34,7 +34,7 @@ public sealed class ChatService
     {
         var payload = new
         {
-            model = Model,          
+            model = Model,
             max_tokens = 150,
             messages = new object[]
             {
@@ -43,5 +43,13 @@ public sealed class ChatService
             }
         };
 
+        using var res = await _http.PostAsJsonAsync(
+            "https://nano-gpt.com/api/v1/chat/completions", payload);
+        res.EnsureSuccessStatusCode();
+
+        using var doc = JsonDocument.Parse(
+            await res.Content.ReadAsStringAsync());
+        return doc.RootElement.GetProperty("choices")[0]
+                  .GetProperty("message").GetProperty("content").GetString() ?? "";
     }
 }
