@@ -26,7 +26,8 @@ DotNetEnv.Env.Load();
 var chatModel = Environment.GetEnvironmentVariable("NANO_GPT_MODEL")
     ?? "openai/gpt-4o-mini";
 BotState.Chat = new ChatService(Env("NANO_GPT_API_KEY"), chatModel);
-BotState.Stt = new SttService(Env("NANO_GPT_API_KEY"));
+//BotState.Stt = new SttService(Env("NANO_GPT_API_KEY"));
+BotState.Stt = new LocalSttService();
 TtsProvider.Init();
 
 Console.WriteLine($"Chat model:  {BotState.Chat.Model}");
@@ -47,15 +48,11 @@ var discord = new DiscordClient(new DiscordConfiguration
 BotState.Client = discord;
 
 // ============ 3. Voice module ============
-// EnableIncoming = receive other users' audio (required for STT).
-// MaxDaveProtocolVersion = 0 disables DAVE/MLS end-to-end encryption
-// and runs on transport encryption (protocol 0). This also removes
-// the native libdave console log spam. Set it to 1 (the default) to
-// use Discord's E2EE instead - both modes work with this bot.
 discord.UseVoice(new VoiceConfiguration
 {
     EnableIncoming = true,
-    MaxDaveProtocolVersion = 0,
+    EnableDebugLogging = true,
+    MaxDaveProtocolVersion = 1,
 });
 
 // ============ 4. Slash commands ============
@@ -94,9 +91,9 @@ public static class BotState
 {
     public static DiscordClient Client = null!;
     public static ChatService Chat = null!;
-    public static SttService Stt = null!;
+    //public static SttService Stt = null!;
+    public static LocalSttService Stt = null!;
     public static VoiceConnection? Voice;
-    // No Opus decoder needed: DisCatSharp decodes Opus -> PcmData itself.
     public static readonly ConcurrentDictionary<ulong, string> UserNames = new();
     public static readonly ConcurrentDictionary<ulong, UtteranceDetector> Detectors = new();
     public static readonly SemaphoreSlim SpeakLock = new(1, 1);
@@ -257,41 +254,63 @@ public class VoiceCommands : ApplicationCommandsModule
     [SlashCommand("join", "Bot joins your voice channel")]
     public async Task Join(InteractionContext ctx)
     {
-        var guild = ctx.Guild;
-        if (guild is null)
+        await ctx.CreateResponseAsync(
+            InteractionResponseType.DeferredChannelMessageWithSource,
+            new DiscordInteractionResponseBuilder());
+
+        try
         {
-            await Respond(ctx, "Only usable inside a server.");
-            return;
-        }
+            Console.WriteLine("[JOIN] Command received.");
 
-        // Which voice channel is the caller in?
-        var voiceStates = guild.VoiceStates;
-        if (voiceStates is null
-            || !voiceStates.TryGetValue(ctx.User.Id, out var voiceState)
-            || voiceState.Channel is null)
+            var guild = ctx.Guild;
+            if (guild is null)
+            {
+                await Edit(ctx, "Only usable inside a server.");
+                return;
+            }
+
+            if (guild.VoiceStates is null
+                || !guild.VoiceStates.TryGetValue(ctx.User.Id, out var voiceState)
+                || voiceState.Channel is null)
+            {
+                await Edit(ctx, "You are not in a voice channel!");
+                return;
+            }
+
+            Console.WriteLine("[JOIN] Connecting to voice...");
+
+            var vnc = await voiceState.Channel.ConnectAsync();
+
+            Console.WriteLine("[JOIN] Voice connection established.");
+
+            vnc.EnableDebugLogging = true;
+            vnc.VoiceReceived += VoicePipeline.OnVoiceReceived;
+
+            BotState.Voice = vnc;
+
+            await Edit(ctx, "I'm here! Just talk to me.");
+            Console.WriteLine("[JOIN] Completed.");
+        }
+        catch (Exception ex)
         {
-            await Respond(ctx, "You are not in a voice channel!");
-            return;
+            Console.WriteLine($"[JOIN ERROR] {ex}");
+
+            await Edit(ctx, $"Voice connection failed: {ex.Message}");
         }
-
-        // Connect. Speaking state + Opus encoding are handled
-        // internally by DisCatSharp.
-        var vnc = await voiceState.Channel.ConnectAsync();
-
-        // Receive other users' audio -> STT pipeline
-        vnc.VoiceReceived += VoicePipeline.OnVoiceReceived;
-
-        BotState.Voice = vnc;
-        await Respond(ctx, "I'm here! Just talk to me.");
     }
 
     [SlashCommand("leave", "Bot leaves the voice channel")]
     public async Task Leave(InteractionContext ctx)
     {
+        // Same defer pattern: also answers asynchronously.
+        await ctx.CreateResponseAsync(
+            InteractionResponseType.DeferredChannelMessageWithSource,
+            new DiscordInteractionResponseBuilder());
+
         var vnc = BotState.Voice;
         if (vnc is null)
         {
-            await Respond(ctx, "I'm not in a voice channel right now.");
+            await Edit(ctx, "I'm not in a voice channel right now.");
             return;
         }
 
@@ -303,7 +322,7 @@ public class VoiceCommands : ApplicationCommandsModule
         BotState.Detectors.Clear();
 
         vnc.Disconnect();
-        await Respond(ctx, "Bye! o/");
+        await Edit(ctx, "Bye! o/");
     }
 
     [SlashCommand("tts", "Switch between ElevenLabs and the local voice")]
@@ -332,6 +351,12 @@ public class VoiceCommands : ApplicationCommandsModule
         await Respond(ctx, $"Chat model switched to: {modelId}");
     }
 
+    // After a defer you must use EditResponseAsync instead of
+    // CreateResponseAsync - this helper shortens the calls.
+    private static Task Edit(InteractionContext ctx, string text)
+        => ctx.EditResponseAsync(new DiscordWebhookBuilder().WithContent(text));
+
+    // Direct answer for commands that did NOT defer (fast paths)
     private static Task Respond(InteractionContext ctx, string text)
         => ctx.CreateResponseAsync(
             InteractionResponseType.ChannelMessageWithSource,
