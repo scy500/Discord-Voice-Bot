@@ -1,4 +1,4 @@
-Vibe coding a real time conversational discord bot in C# using DisCatSharp.
+# Vibe coding a real time conversational discord bot in C# using DisCatSharp.
 - STT ( Local Whisper ) Chat API and TTS ( Elevenlabs / XTTS )
 - TTS ( Elevenlabs API, or local Qwewen3 / pocket tts )
 - Chat completion through api ( nanogpt / openrouter )
