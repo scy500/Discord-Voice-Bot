@@ -35,11 +35,9 @@ var chatModel = Environment.GetEnvironmentVariable("NANO_GPT_MODEL")
     ?? "openai/gpt-4o-mini";
 BotState.Chat = new ChatService(Env("NANO_GPT_API_KEY"), chatModel);
 BotState.Stt = new LocalSttService();
-TtsProvider.Init();   // 'qwen' | 'pocket' | 'elevenlabs' via .env
+TtsProvider.Init();   // scans .env for *_TTS_URL vars + elevenlabs
 
 Console.WriteLine($"Chat model:  {BotState.Chat.Model}");
-Console.WriteLine("TTS provider: "
-    + (Environment.GetEnvironmentVariable("TTS_PROVIDER") ?? "local"));
 
 // ============ 2. Discord client ============
 // GuildMembers = privileged intent! Enable it in the Discord
@@ -115,16 +113,51 @@ public static class VoicePipeline
         @"[^.!?…]+[.!?…]+[""')\]]*|[^.!?…]+$",
         RegexOptions.Compiled);
 
-    // Split a reply into spoken sentences (., !, ?, ...)
+    private static int WordCount(string s)
+        => s.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+
+    // Split a reply into spoken sentences (., !, ?, ...).
+    //
+    // Tiny fragments (like "Siehst?" or "Übrig?") cost a FULL TTS
+    // roundtrip (~1-1.5s base overhead) for half a second of audio.
+    // Merging them into their neighbor sentence makes the first
+    // chunk longer (which is fine: it starts playing while the
+    // rest is still generating) and saves whole roundtrips.
     private static List<string> SplitSentences(string text)
     {
-        var parts = new List<string>();
+        // below this word count a fragment merges into its neighbor
+        const int MinWords = 4;
+
+        var raw = new List<string>();
         foreach (Match m in SentenceRx.Matches(text.Trim()))
         {
             var s = m.Value.Trim();
-            if (s.Length > 0) parts.Add(s);
+            if (s.Length > 0) raw.Add(s);
         }
-        return parts;
+        if (raw.Count == 0) return raw;
+
+        // 1) forward merge: tiny fragment + following sentence
+        var result = new List<string>();
+        for (int i = 0; i < raw.Count; i++)
+        {
+            if (i + 1 < raw.Count && WordCount(raw[i]) < MinWords)
+            {
+                result.Add(raw[i] + " " + raw[i + 1]);
+                i++;   // skip the merged-in neighbor
+            }
+            else
+                result.Add(raw[i]);
+        }
+
+        // 2) backward merge: a tiny trailing fragment (nothing after
+        //    it to merge forward into) joins the last chunk instead
+        if (result.Count > 1 && WordCount(result[^1]) < MinWords)
+        {
+            result[^2] += " " + result[^1];
+            result.RemoveAt(result.Count - 1);
+        }
+
+        return result;
     }
 
     // DisCatSharp: VoiceReceived is an event ON the VoiceConnection.
@@ -254,12 +287,13 @@ public static class VoicePipeline
             if (vnc is null) return;
             var sink = vnc.GetTransmitSink();
 
-            // --- 3+4. TTS und Playback PARALLEL via Queue ---
+            // --- 3+4. TTS + playback in parallel via a queue ---
             // Sentence 1 starts playing while sentences 2..n are still
             // being generated - perceived latency = time until FIRST
             // audio, not until the whole reply is synthesized.
             var sentences = SplitSentences(reply);
-            Console.WriteLine($"[Lat] Split: {sentences.Count} Saetze");
+            Console.WriteLine(
+                $"[Lat] Split: {sentences.Count} sentences");
 
             // Bounded: producer pauses when > 2 chunks are buffered
             var queue = Channel.CreateBounded<byte[]>(
@@ -353,7 +387,7 @@ public class VoiceCommands : ApplicationCommandsModule
             BotState.Chat.ResetHistory();
             Console.WriteLine("[JOIN] Chat context reset.");
 
-            vnc.EnableDebugLogging = BotState.DebugLogging;   // was: true
+            vnc.EnableDebugLogging = BotState.DebugLogging;
             vnc.VoiceReceived += VoicePipeline.OnVoiceReceived;
 
             BotState.Voice = vnc;
@@ -395,17 +429,22 @@ public class VoiceCommands : ApplicationCommandsModule
         await Edit(ctx, "Bye! o/");
     }
 
-    [SlashCommand("tts", "Switch TTS provider: qwen, pocket or elevenlabs")]
+    [SlashCommand("tts", "Switch the TTS provider")]
     public async Task Switch(InteractionContext ctx,
-        [Option("provider", "'qwen', 'pocket' or 'elevenlabs'")] string provider)
+        [Option("provider", "e.g. 'qwen3', 'pocket', 'elevenlabs'")] string provider)
     {
-        if (provider is not ("qwen" or "local" or "pocket" or "elevenlabs"))
+        // No hardcoded whitelist - TtsProvider validates against
+        // whatever is registered via .env (*_TTS_URL vars).
+        try
         {
-            await Respond(ctx, "Only 'qwen', 'pocket' or 'elevenlabs' allowed.");
-            return;
+            TtsProvider.Switch(provider);
+            await Respond(ctx, $"Voice switched to: {provider} "
+                + $"(available: {string.Join(", ", TtsProvider.Names)})");
         }
-        TtsProvider.Switch(provider);
-        await Respond(ctx, $"Voice switched to: {provider}");
+        catch (Exception ex)
+        {
+            await Respond(ctx, ex.Message);
+        }
     }
 
     [SlashCommand("model", "Switch the chat model (ID from nano-gpt.com/models)")]
