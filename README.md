@@ -63,7 +63,7 @@ ELEVENLABS_VOICE_ID= Choose a voice ID. Clone and Community voices not available
 | Port | Service | Set via |
 |------|---------|---------|
 | 8000 | Whisper STT (OpenAI-compatible) | `LOCAL_STT_URL` |
-| 8765 | Qwen3 TTS server | `LOCAL_TTS_URL` |
+| 8765 | Qwen3 TTS server | `QWEN3_TTS_URL` |
 | 8766 | pocket-tts server | `POCKET_TTS_URL` |
 
 The TTS servers are small Flask apps (`tts-server/`) that expose
