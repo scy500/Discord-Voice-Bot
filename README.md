@@ -1,35 +1,79 @@
-# Vibe coding a real time conversational discord bot in C# using DisCatSharp.
-- STT ( Local Whisper ) Chat API and TTS ( Elevenlabs / XTTS )
-- TTS ( Elevenlabs API, or local Qwewen3 / pocket tts )
-- Chat completion through api ( nanogpt / openrouter )
+# Discord Voice Bot
 
+A real-time conversational Discord bot in C# using DisCatSharp.
+Listens in a voice channel, transcribes speech (local Whisper), answers
+via a chat completion API (NanoGPT) and talks back with TTS 
+locally (Qwen3 / pocket-tts) or via ElevenLabs.
 
-For now only Nanogpt has been tested and confirmed working.
-You need to have a local STT model like faster-whisper-small installed.
+## Pipeline
 
-You need to create an .env file in the projects root folder.
+Discord voice → STT (faster-whisper, :8000) → Chat (NanoGPT API)
+→ TTS (Qwen3 :8765 / pocket-tts :8766 / ElevenLabs) → Discord voice
 
-# .env - local secrets. NEVER show this to anyone. 
+Per-sentence playback: the first sentence starts playing while the
+rest of the reply is still being generated.
 
-Discord
-DISCORD_TOKEN= Your discord bot token
+## Features
 
-NanoGPT chat completion
-NANO_GPT_API_KEY= Your private API Key
+- `/join`, `/leave` - connect to your voice channel
+- `/tts <qwen|pocket|elevenlabs>` - switch TTS provider at runtime
+- `/model <id>` - switch chat model at runtime (nano-gpt.com/models)
+- Conversation history (last 5 exchanges, reset on `/join`)
+- Per-stage latency logging (`[Lat] STT / LLM / TTS`)
+- `BOT_DEBUG=1` for verbose voice debug logs
 
-Which chat model to use (exact ID from nano-gpt.com/models)
+## Setup
+
+1. Discord Developer Portal: create a bot, enable *Server Members
+   Intent* (privileged) and invite it with voice permissions.
+2. Create a `.env` file in the project root (template below,
+   also see `.env.example`). Never show your `.env` and api keys to anyone.
+3. Start the local services (see *Ports*).
+4. `dotnet run`
+
+## .env template
+
+```dotenv
+# Discord
+DISCORD_TOKEN=your-bot-token
+
+# Chat completion (NanoGPT tested, OpenRouter-style API)
+NANO_GPT_API_KEY=your-key
 NANO_GPT_MODEL=google/gemma-4-31b-it
 
-Local STT Model
-LOCAL_STT_MODEL= Your local STT Model
+# STT - local faster-whisper, OpenAI-compatible endpoint
+LOCAL_STT_MODEL=small
+LOCAL_STT_URL=http://127.0.0.1:8000/v1/audio/transcriptions
 
-TTS switch: 'elevenlabs' or 'local'
-TTS_PROVIDER=elevenlabs
+# TTS - 'qwen' | 'pocket' | 'elevenlabs'
+TTS_PROVIDER=qwen
+QWEN3_TTS_URL=http://127.0.0.1:8765/tts
+POCKET_TTS_URL=http://127.0.0.1:8766/tts
 
-ElevenLabs (only needed for TTS_PROVIDER=elevenlabs)
-ELEVENLABS_API_KEY= Your Elevenlabs API Key
+# ElevenLabs (only needed for TTS_PROVIDER=elevenlabs)
+ELEVENLABS_API_KEY=your-key
+ELEVENLABS_VOICE_ID= Choose a voice ID. Clone and Community voices not available in free elevenlabs trial
 
-ELEVENLABS_VOICE_ID= Your chosen Voice ID. Free trial can not use community voices in API as of writing this.
+# optional
+# BOT_DEBUG=1
+```
 
-Local XTTS server (only needed for TTS_PROVIDER=local)
-LOCAL_TTS_URL=http://localhost:8765/tts
+## Ports
+
+| Port | Service | Set via |
+|------|---------|---------|
+| 8000 | Whisper STT (OpenAI-compatible) | `LOCAL_STT_URL` |
+| 8765 | Qwen3 TTS server | `QWEN3_TTS_URL` |
+| 8766 | pocket-tts server | `POCKET_TTS_URL` |
+
+The TTS servers are small Flask apps (`tts-server/`) that expose
+`POST /tts` with `{"text": "..."}` and answer with a WAV file
+(16-bit PCM, mono). Any TTS implementing that contract can be
+added by pointing a new `*_TTS_URL` variable at it.
+
+## Project layout
+
+- `Program.cs` - bot boot + voice pipeline
+- `Audio/` - PCM conversion, WAV parsing, VAD (utterance detection)
+- `Services/` - chat, STT and the switchable TTS providers
+- `tts-server/` - local TTS server scripts (Qwen3, pocket-tts)
