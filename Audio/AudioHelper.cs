@@ -56,8 +56,14 @@ public static class AudioHelper
         using var ms = new MemoryStream(wav);
         using var r = new BinaryReader(ms);
 
-        if (Encoding.ASCII.GetString(r.ReadBytes(4)) != "RIFF"
-            || Encoding.ASCII.GetString(r.ReadBytes(4)) != "WAVE")
+        // RIFF header: "RIFF" + 4-byte chunk size + "WAVE"
+        if (Encoding.ASCII.GetString(r.ReadBytes(4)) != "RIFF")
+            throw new Exception("Did not receive a WAV file.");
+
+        r.ReadInt32(); // RIFF chunk size: previously wrongly compared
+                       // against "WAVE" -> rejected every valid WAV
+
+        if (Encoding.ASCII.GetString(r.ReadBytes(4)) != "WAVE")
             throw new Exception("Did not receive a WAV file.");
 
         int rate = 0, channels = 0;
@@ -81,6 +87,10 @@ public static class AudioHelper
 
             ms.Position = end + (size % 2); // skip chunk padding
         }
+
+        if (rate == 0 || channels == 0 || pcm.Length == 0)
+            throw new Exception("WAV header incomplete.");
+
         return (pcm, rate, channels);
     }
 

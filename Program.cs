@@ -1,14 +1,16 @@
 ﻿// Program.cs - Discord voice bot (DisCatSharp 10.7)
 // Migrated from NetCord 1.0.0-beta.31 to DisCatSharp.
 //
-// Pipeline: listen (timer-based VAD) -> STT (Whisper via NanoGPT)
-//           -> chat (NanoGPT) -> TTS (ElevenLabs / local XTTS)
+// Pipeline: listen (timer-based VAD) -> STT (local Whisper)
+//           -> chat (NanoGPT) -> TTS (ElevenLabs / local Qwen3 / local Pocket-TTS)
 //           -> speak (Voice transmit sink).
 //
 // All DisCatSharp APIs used here were verified against the official
 // source code and docs (Aiko-IT-Systems/DisCatSharp, branch "main").
 
 using System.Collections.Concurrent;
+using System.Text.RegularExpressions;
+using System.Threading.Channels;
 using DisCatSharp;
 using DisCatSharp.ApplicationCommands;
 using DisCatSharp.ApplicationCommands.Attributes;
@@ -22,13 +24,18 @@ using DisCatSharp.Voice.EventArgs;
 // Must run BEFORE any Env(...) call below.
 DotNetEnv.Env.Load();
 
+// Debug spam (dave decryptor/encryptor logs, RX frames) is OFF by
+// default - console output costs real time at 50 frames/s/user.
+// Set BOT_DEBUG=1 in .env to get the old chatty behavior back.
+BotState.DebugLogging =
+    Environment.GetEnvironmentVariable("BOT_DEBUG") == "1";
+
 // ============ 1. Boot services ============
 var chatModel = Environment.GetEnvironmentVariable("NANO_GPT_MODEL")
     ?? "openai/gpt-4o-mini";
 BotState.Chat = new ChatService(Env("NANO_GPT_API_KEY"), chatModel);
-//BotState.Stt = new SttService(Env("NANO_GPT_API_KEY"));
 BotState.Stt = new LocalSttService();
-TtsProvider.Init();
+TtsProvider.Init();   // 'qwen' | 'pocket' | 'elevenlabs' via .env
 
 Console.WriteLine($"Chat model:  {BotState.Chat.Model}");
 Console.WriteLine("TTS provider: "
@@ -51,7 +58,7 @@ BotState.Client = discord;
 discord.UseVoice(new VoiceConfiguration
 {
     EnableIncoming = true,
-    EnableDebugLogging = true,
+    EnableDebugLogging = BotState.DebugLogging,   // was: true (spam)
     MaxDaveProtocolVersion = 1,
 });
 
@@ -89,9 +96,9 @@ static string Env(string name)
 // ============ 6. Shared state ============
 public static class BotState
 {
+    public static bool DebugLogging;
     public static DiscordClient Client = null!;
     public static ChatService Chat = null!;
-    //public static SttService Stt = null!;
     public static LocalSttService Stt = null!;
     public static VoiceConnection? Voice;
     public static readonly ConcurrentDictionary<ulong, string> UserNames = new();
@@ -103,7 +110,22 @@ public static class BotState
 // ============ 7. The pipeline: listen -> think -> speak ============
 public static class VoicePipeline
 {
-    private static int _rxFrames;
+    // Compiled once, not per call
+    private static readonly Regex SentenceRx = new(
+        @"[^.!?…]+[.!?…]+[""')\]]*|[^.!?…]+$",
+        RegexOptions.Compiled);
+
+    // Split a reply into spoken sentences (., !, ?, ...)
+    private static List<string> SplitSentences(string text)
+    {
+        var parts = new List<string>();
+        foreach (Match m in SentenceRx.Matches(text.Trim()))
+        {
+            var s = m.Value.Trim();
+            if (s.Length > 0) parts.Add(s);
+        }
+        return parts;
+    }
 
     // DisCatSharp: VoiceReceived is an event ON the VoiceConnection.
     // e.PcmData is already decoded PCM (s16le), format in e.AudioFormat.
@@ -120,7 +142,7 @@ public static class VoicePipeline
         var user = e.User;
         if (user is null)
         {
-            // Diagnostics: SSRC -> user mapping not (yet) established
+            // Rare + important enough to always log: SSRC mapping lost
             Console.WriteLine($"[RX] Frame WITHOUT user mapping! ssrc={e.Ssrc}");
             return Task.CompletedTask;
         }
@@ -136,18 +158,18 @@ public static class VoicePipeline
             (int)e.AudioFormat.SampleRate,
             (int)e.AudioFormat.ChannelCount);
 
-        // Diagnostics: log the first frames, then every 500th
-        int n = Interlocked.Increment(ref _rxFrames);
-        if (n <= 10 || n % 500 == 0)
+        if (BotState.DebugLogging)
             Console.WriteLine(
-                $"[RX #{n}] user={user.Username} bytes={pcm48k.Length} " +
+                $"[RX] user={user.Username} bytes={pcm48k.Length} " +
                 $"rate={e.AudioFormat.SampleRate} ch={e.AudioFormat.ChannelCount}");
 
-        // One VAD per user; finished utterances arrive via callback
-        var detector = BotState.Detectors.GetOrAdd(
-            user.Id,
-            id => new UtteranceDetector(
-                pcm => _ = RespondAsync(pcm, id)));
+        // Lock-free fast path: a dictionary read per frame is cheaper
+        // than GetOrAdd's delegate check on every single packet.
+        if (!BotState.Detectors.TryGetValue(user.Id, out var detector))
+            detector = BotState.Detectors.GetOrAdd(
+                user.Id,
+                id => new UtteranceDetector(
+                    pcm => _ = RespondAsync(pcm, id)));
 
         detector.Process(pcm48k);
         return Task.CompletedTask;
@@ -199,16 +221,20 @@ public static class VoicePipeline
 
     static async Task RespondAsync(byte[] pcm48k, ulong userId)
     {
-        // Only one response at a time
+        // Only one response at a time; drop the utterance if busy.
         if (!await BotState.SpeakLock.WaitAsync(0)) return;
         try
         {
+            var swTotal = System.Diagnostics.Stopwatch.StartNew();
             BotState.BotIsSpeaking = true;
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
 
             // --- 1. STT: what was said? ---
             var wav = AudioHelper.ToWav16kMono(pcm48k);
             var heard = await BotState.Stt.TranscribeAsync(wav);
             if (string.IsNullOrWhiteSpace(heard)) return;
+            Console.WriteLine($"[Lat] STT:  {sw.ElapsedMilliseconds,5} ms");
 
             if (!BotState.UserNames.TryGetValue(userId, out var name))
             {
@@ -219,22 +245,63 @@ public static class VoicePipeline
             Console.WriteLine($"{name}: {heard}");
 
             // --- 2. Chat: personality replies ---
+            sw.Restart();
             var reply = await BotState.Chat.GetReplyAsync(name, heard);
+            Console.WriteLine($"[Lat] LLM:  {sw.ElapsedMilliseconds,5} ms");
             Console.WriteLine($"Bot: {reply}");
 
-            // --- 3. TTS: ElevenLabs or local ---
-            var audio = await TtsProvider.Current.SynthesizeAsync(reply);
-            var pcm48 = AudioHelper.ResampleTo48kStereo(audio.Pcm, audio.SampleRate);
-
-            // --- 4. Play it back ---
-            // The transmit sink encodes PCM (48 kHz stereo s16le) to
-            // Opus and sends it. CopyToAsync is DisCatSharp's own
-            // Stream -> VoiceTransmitSink helper.
             var vnc = BotState.Voice;
             if (vnc is null) return;
             var sink = vnc.GetTransmitSink();
-            using var stream = new MemoryStream(pcm48);
-            await stream.CopyToAsync(sink);
+
+            // --- 3+4. TTS und Playback PARALLEL via Queue ---
+            // Sentence 1 starts playing while sentences 2..n are still
+            // being generated - perceived latency = time until FIRST
+            // audio, not until the whole reply is synthesized.
+            var sentences = SplitSentences(reply);
+            Console.WriteLine($"[Lat] Split: {sentences.Count} Saetze");
+
+            // Bounded: producer pauses when > 2 chunks are buffered
+            var queue = Channel.CreateBounded<byte[]>(
+                new BoundedChannelOptions(2)
+                {
+                    SingleReader = true,
+                    SingleWriter = true,
+                });
+
+            // Background player: plays exactly ONE chunk at a time,
+            // in real time and in order. While chunk N is playing,
+            // the producer above already generates chunk N+1.
+            var playback = Task.Run(async () =>
+            {
+                await foreach (var pcm in queue.Reader.ReadAllAsync())
+                {
+                    using var stream = new MemoryStream(pcm);
+                    await stream.CopyToAsync(sink);
+                }
+                await sink.FlushAsync();
+            });
+
+            foreach (var chunk in sentences)
+            {
+                sw.Restart();
+                var audio = await TtsProvider.Current.SynthesizeAsync(chunk);
+                Console.WriteLine(
+                    $"[Lat] TTS:  {sw.ElapsedMilliseconds,5} ms  {chunk}");
+
+                sw.Restart();
+                var pcm48 = AudioHelper.ResampleTo48kStereo(
+                    audio.Pcm, audio.SampleRate);
+                Console.WriteLine(
+                    $"[Lat] Resample: {sw.ElapsedMilliseconds,5} ms");
+
+                await queue.Writer.WriteAsync(pcm48);
+            }
+            queue.Writer.Complete();
+
+            await playback;   // until the last sample has been sent
+            Console.WriteLine(
+                $"[Lat] TOTAL: {swTotal.ElapsedMilliseconds,5} ms");
         }
         catch (Exception ex)
         {
@@ -283,12 +350,15 @@ public class VoiceCommands : ApplicationCommandsModule
 
             Console.WriteLine("[JOIN] Voice connection established.");
 
-            vnc.EnableDebugLogging = true;
+            BotState.Chat.ResetHistory();
+            Console.WriteLine("[JOIN] Chat context reset.");
+
+            vnc.EnableDebugLogging = BotState.DebugLogging;   // was: true
             vnc.VoiceReceived += VoicePipeline.OnVoiceReceived;
 
             BotState.Voice = vnc;
 
-            await Edit(ctx, "I'm here! Just talk to me.");
+            await Edit(ctx, "Meddl Leude.");
             Console.WriteLine("[JOIN] Completed.");
         }
         catch (Exception ex)
@@ -299,7 +369,7 @@ public class VoiceCommands : ApplicationCommandsModule
         }
     }
 
-    [SlashCommand("leave", "Bot leaves the voice channel")]
+    [SlashCommand("leave", "Bot leaves your voice channel")]
     public async Task Leave(InteractionContext ctx)
     {
         // Same defer pattern: also answers asynchronously.
@@ -325,13 +395,13 @@ public class VoiceCommands : ApplicationCommandsModule
         await Edit(ctx, "Bye! o/");
     }
 
-    [SlashCommand("tts", "Switch between ElevenLabs and the local voice")]
+    [SlashCommand("tts", "Switch TTS provider: qwen, pocket or elevenlabs")]
     public async Task Switch(InteractionContext ctx,
-        [Option("provider", "'local' or 'elevenlabs'")] string provider)
+        [Option("provider", "'qwen', 'pocket' or 'elevenlabs'")] string provider)
     {
-        if (provider is not ("local" or "elevenlabs"))
+        if (provider is not ("qwen" or "local" or "pocket" or "elevenlabs"))
         {
-            await Respond(ctx, "Only 'local' or 'elevenlabs' allowed.");
+            await Respond(ctx, "Only 'qwen', 'pocket' or 'elevenlabs' allowed.");
             return;
         }
         TtsProvider.Switch(provider);
