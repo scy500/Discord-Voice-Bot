@@ -527,7 +527,7 @@ BotState.Voice = vnc;
 vnc.VoiceReceived += VoicePipeline.OnVoiceReceived;
 }
 
-await Edit(ctx, "Meddl Leude.");
+await Edit(ctx, "Hallo Leute! Ich bin bereit!");
 
 Console.WriteLine("[JOIN] Completed.");
 }
