@@ -1,0 +1,43 @@
+[
+  {
+"name": "Whisper STT",
+"type": "docker",
+"dockerContainer": "whisper",
+"healthUrl": "http://127.0.0.1:8000/v1/models",
+"spamFilter": []
+  },
+  {
+"name": "Qwen3 TTS",
+"type": "process",
+"command": "F:\\ITSachen\\TTS\\Qwen3\\venv\\Scripts\\python.exe",
+"arguments": "-X utf8 -u server.py",
+"workingDir": "F:\\ITSachen\\TTS\\Qwen3",
+"healthUrl": "http://127.0.0.1:8765/health",
+"spamFilter": []
+  },
+  {
+"name": "Pocket TTS",
+"type": "process",
+"command": "F:\\ITSachen\\TTS\\PocketTTS\\venv\\Scripts\\python.exe",
+"arguments": "-X utf8 -u server.py",
+"workingDir": "F:\\ITSachen\\TTS\\PocketTTS",
+"healthUrl": "http://127.0.0.1:8766/health",
+"spamFilter": []
+  },
+  {
+"name": "Discord Bot",
+"type": "process",
+"command": "dotnet",
+"arguments": "run",
+"workingDir": "D:\\IT Sachen\\repos\\DiscordBot DRA\\VoiceBot",
+"healthUrl": null,
+"spamFilter": [
+  "Decrypt skipping silence",
+  "Decrypted audio:",
+  "Encrypted audio:",
+  "Last encrypted frame",
+  "Retrieving key for generation",
+  "Resetting MLS session"
+]
+  }
+]

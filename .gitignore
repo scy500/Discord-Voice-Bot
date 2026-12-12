@@ -1,0 +1,35 @@
+# Build artifacts
+bin/
+obj/
+.vs/
+*.user
+*.suo
+
+# Secrets
+Properties/launchSettings.json
+.env
+*.env
+.env.*
+!.env.example
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Models
+*.gguf
+*.onnx
+*.pt
+*.pth
+*.ckpt
+
+# Logs
+*.log
+*.log.*
+logs/
+
+# Audio recordings
+*.wav
+*.pcm
